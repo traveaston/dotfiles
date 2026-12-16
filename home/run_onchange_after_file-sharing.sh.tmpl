@@ -1,0 +1,46 @@
+{{ if and (eq .platform "darwin") (has .machine (list "zeus")) -}}
+#!/bin/bash
+# smbd's launchd plist ships Disabled = true, so it needs the enable override
+# before bootstrap.
+set -euo pipefail
+
+shares=(
+  "$HOME/Public"
+)
+
+prefs=/Library/Preferences/SystemConfiguration/com.apple.smb.server
+label=com.apple.smbd
+
+# Read each state into a variable first: grep -q in a pipe can SIGPIPE the
+# reader, which pipefail turns into a false "not set".
+services=$(defaults read "$prefs" EnabledServices 2>/dev/null || true)
+grep -qw disk <<<"$services" ||
+  sudo defaults write "$prefs" EnabledServices -array-add disk
+
+overrides=$(launchctl print-disabled system)
+grep -qF "\"$label\" => enabled" <<<"$overrides" ||
+  sudo launchctl enable "system/$label"
+
+# The prefs write can make smb-sync-preferences load smbd first, so a failed
+# bootstrap is fine when the service is there afterwards.
+if ! launchctl print "system/$label" >/dev/null 2>&1; then
+  sudo launchctl bootstrap system "/System/Library/LaunchDaemons/$label.plist" ||
+    launchctl print "system/$label" >/dev/null
+fi
+
+shared=$(sharing -l | awk -F '\t+' '$1 == "path:" { print $2 }')
+# sharing -a turns guest access on unless given -g 000.
+for dir in "${shares[@]}"; do
+  grep -qxF "$dir" <<<"$shared" || sudo sharing -a "$dir" -g 000
+done
+
+for _ in 1 2 3 4 5; do
+  nc -z localhost 445 && break
+  sleep 1
+done
+if ! nc -z localhost 445; then
+  echo "file-sharing: nothing listening on port 445" >&2
+  exit 1
+fi
+sharing -l
+{{ end -}}
