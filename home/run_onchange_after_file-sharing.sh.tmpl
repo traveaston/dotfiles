@@ -11,8 +11,25 @@ shares=(
 prefs=/Library/Preferences/SystemConfiguration/com.apple.smb.server
 label=com.apple.smbd
 
-# Read each state into a variable first: grep -q in a pipe can SIGPIPE the
-# reader, which pipefail turns into a false "not set".
+share_without_guest_access() {
+  local points dir point guest
+  points=$(sharing -l -f json)
+  for dir in "${shares[@]}"; do
+    point=$(jq -r --arg dir "$dir" \
+      'to_entries[] | select(.value.path == $dir) | .key' <<<"$points")
+    guest=$(jq -r --arg dir "$dir" \
+      '.[] | select(.path == $dir) | .smb_guest_access' <<<"$points")
+    # sharing -a turns guest access on unless given -g 000.
+    if [[ -z $point ]]; then
+      sudo sharing -a "$dir" -g 000
+    elif [[ $guest != 0 ]]; then
+      sudo sharing -e "$point" -g 000
+    fi
+  done
+}
+
+share_without_guest_access
+
 services=$(defaults read "$prefs" EnabledServices 2>/dev/null || true)
 grep -qw disk <<<"$services" ||
   sudo defaults write "$prefs" EnabledServices -array-add disk
@@ -27,12 +44,6 @@ if ! launchctl print "system/$label" >/dev/null 2>&1; then
   sudo launchctl bootstrap system "/System/Library/LaunchDaemons/$label.plist" ||
     launchctl print "system/$label" >/dev/null
 fi
-
-shared=$(sharing -l | awk -F '\t+' '$1 == "path:" { print $2 }')
-# sharing -a turns guest access on unless given -g 000.
-for dir in "${shares[@]}"; do
-  grep -qxF "$dir" <<<"$shared" || sudo sharing -a "$dir" -g 000
-done
 
 for _ in 1 2 3 4 5; do
   nc -z localhost 445 && break
